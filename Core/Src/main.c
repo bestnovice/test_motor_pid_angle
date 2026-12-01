@@ -27,6 +27,10 @@
 #include "drv_can.h"
 #include "dvc_motor.h"
 #include "drv_uart.h"
+#include "spi.h"
+#include "tim.h"
+#include "bsp_imu.h"
+#include <stdio.h>
 #include "math.h"
 #include <string.h>
 /* USER CODE END Includes */
@@ -66,6 +70,10 @@ typedef struct
 
 #define speed_max   (100)
 #define roate_std   (1)
+
+/* 舵机平滑转动: 每20ms更新一次, 每次0.4度, 即约20度/秒 */
+#define SERVO_UPDATE_PERIOD_MS  (20U)
+#define SERVO_STEP_DEG          (0.4f)
 /* USER CODE END PD */
 /* Private macro -------------------------------------------------------------*/
 /* USER CODE BEGIN PM */
@@ -100,6 +108,16 @@ float tar_m4_omega;
 volatile uint32_t UART_Err_Cnt = 0;    //UART错误中断次数, Watch观察
 volatile uint32_t UART_Rearm_Cnt = 0;  //接收重启次数, Watch观察
 
+/* IMU 姿态上报 */
+uint32_t imu_report_last_tick = 0U;
+char imu_buf[96];
+
+/* 舵机与板载按键 */
+float servo_target_angle = 0.0f;   // 舵机当前目标角度
+float servo_current_angle = 0.0f;  // 平滑输出角度
+uint32_t servo_update_last_tick = 0U;
+uint8_t  key_last_state = 0U;       // 按键上一次稳定电平
+uint32_t key_last_tick  = 0U;       // 按键消抖计时
 /* USER CODE END PV */
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
@@ -155,6 +173,76 @@ void UART_Serialplot_Call_Back(uint8_t *Buffer, uint16_t Length)
         mk15_input_byte(Buffer[i]);
     }
 }
+/**
+ * @brief 设置舵机脉宽, 单位us, 限幅500~2500
+ */
+void Servo_Set_Pulse_us(uint16_t us)
+{
+    if(us < 500U)  us = 500U;
+    if(us > 2500U) us = 2500U;
+    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_2, us);
+}
+
+/**
+ * @brief 设置舵机角度 90~120度, 0~180度对应500~2500us
+ */
+void Servo_Set_Angle(float deg)
+{
+    if(deg <  0) deg =  0.0f;
+    if(deg > 40.0f) deg = 40.0f;
+    Servo_Set_Pulse_us((uint16_t)(500.0f + deg * (2000.0f / 180.0f)));
+}
+
+/**
+ * @brief 板载按键扫描(PB2, 按下为高电平), 20ms消抖, 检测到一次按下返回1
+ */
+uint8_t Key_Scan_Pressed(void)
+{
+    uint8_t pressed = 0U;
+    uint8_t now_state = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_2) == GPIO_PIN_SET) ? 1U : 0U;
+
+    if((now_state != key_last_state) && ((HAL_GetTick() - key_last_tick) > 20U))
+    {
+        key_last_state = now_state;
+        key_last_tick  = HAL_GetTick();
+        if(now_state == 1U)
+        {
+            pressed = 1U;
+        }
+    }
+    return pressed;
+}
+
+/**
+ * @brief 舵机角度渐变输出, 避免目标角度突变导致舵机全速摆动
+ */
+void Servo_Smooth_Update(void)
+{
+    if((HAL_GetTick() - servo_update_last_tick) < SERVO_UPDATE_PERIOD_MS)
+    {
+        return;
+    }
+    servo_update_last_tick = HAL_GetTick();
+
+    if(servo_current_angle < servo_target_angle)
+    {
+        servo_current_angle += SERVO_STEP_DEG;
+        if(servo_current_angle > servo_target_angle)
+        {
+            servo_current_angle = servo_target_angle;
+        }
+    }
+    else if(servo_current_angle > servo_target_angle)
+    {
+        servo_current_angle -= SERVO_STEP_DEG;
+        if(servo_current_angle < servo_target_angle)
+        {
+            servo_current_angle = servo_target_angle;
+        }
+    }
+
+    Servo_Set_Angle(servo_current_angle);
+}
 /* USER CODE END 0 */
 /**
  * @brief  The application entry point.
@@ -179,6 +267,10 @@ int main(void)
     MX_CAN1_Init();
     MX_USART2_UART_Init();
     /* USER CODE BEGIN 2 */
+    MX_TIM8_Init();
+    HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_2);
+    Servo_Set_Angle(servo_current_angle);   // 舵机上电输出初始角度
+    servo_update_last_tick = HAL_GetTick();
     BSP_Init(BSP_DC24_LU_ON | BSP_DC24_LD_ON | BSP_DC24_RU_ON | BSP_DC24_RD_ON);
     CAN_Init(&hcan1, CAN_Motor_Call_Back);
 
@@ -212,6 +304,12 @@ int main(void)
     tar_m3_omega = 0.0f;
     tar_m4_omega = 0.0f;
     mk15_last_valid_tick = HAL_GetTick();
+
+    /* IMU 初始化: SPI5 + MPU6500/IST8310 + 四元数姿态解算 */
+    MX_SPI5_Init();
+    mpu_device_init();
+    init_quaternion();
+    imu_report_last_tick = HAL_GetTick();
 		
 		HAL_GPIO_WritePin(GPIOE, GPIO_PIN_11, GPIO_PIN_RESET);   // PE11 灭
     HAL_GPIO_WritePin(GPIOF, GPIO_PIN_14, GPIO_PIN_SET); 
@@ -221,6 +319,20 @@ int main(void)
 
     while (1)
     {
+        //==== 板载按键触发舵机: 每按一次在90度和120度之间切换 ====
+        if(Key_Scan_Pressed())
+        {
+            if(servo_target_angle > 30.0f)
+            {
+                servo_target_angle = 0.0f;
+            }
+            else
+            {
+                servo_target_angle = 40.0f;
+            }
+        }
+        Servo_Smooth_Update();
+
         //==== MK15 300ms超时保护 ====
         if((HAL_GetTick() - mk15_last_valid_tick) > MK15_TIMEOUT_MS)
         {
@@ -271,6 +383,19 @@ int main(void)
                     UART_Rearm_Cnt++;
                 }
             }
+        }
+
+        //==== IMU 姿态解算 (MPU6500+IST8310, dt 由 HAL_GetTick 自适应) ====
+        mpu_get_data();
+        imu_ahrs_update();
+        imu_attitude_update();
+
+        //==== 通过 UART2 每 100ms 上报 Roll/Pitch/Yaw ====
+        if((HAL_GetTick() - imu_report_last_tick) >= 100U)
+        {
+            imu_report_last_tick = HAL_GetTick();
+            sprintf(imu_buf, " Roll: %8.3f    Pitch: %8.3f    Yaw: %8.3f\n", imu.rol, imu.pit, imu.yaw);
+            HAL_UART_Transmit(&huart2, (uint8_t *)imu_buf, strlen(imu_buf), 55);
         }
 
         //设置电机目标

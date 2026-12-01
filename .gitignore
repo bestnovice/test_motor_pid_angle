@@ -18,3 +18,6 @@ MDK-ARM/build_log.txt
 # OS files
 Thumbs.db
 .DS_Store
+
+# Local source backups
+_backup_*/
